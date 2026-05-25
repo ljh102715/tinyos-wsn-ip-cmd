@@ -15,6 +15,11 @@ enum {
   CMD_GET_CHANNEL    = 5,
   CMD_GET_TX_POWER   = 6,
 
+  CMD_GET_LOCALTIME  = 7,
+  CMD_GET_GLOBALTIME = 8,
+  CMD_GET_FTSP_VALID = 9,
+  CMD_GET_FTSP_ROOT = 10,
+
   STATUS_OK          = 0,
   STATUS_ERROR       = 1,
   STATUS_BUSY        = 2,
@@ -29,6 +34,8 @@ typedef nx_struct my_packet {
   nx_uint16_t target;
   nx_uint16_t value;
   nx_uint8_t  status;
+
+  nx_uint32_t time_value;
 } my_packet_t;
 
 #endif

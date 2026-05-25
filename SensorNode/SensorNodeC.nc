@@ -10,9 +10,12 @@ module SensorNodeC {
   uses interface Receive as RadioReceive;
   uses interface AMSend;
   uses interface Packet;
+  uses interface TimeSyncInfo;
 
   uses interface Read<uint16_t> as Temperature;
   uses interface Read<uint16_t> as Battery;
+
+  uses interface GlobalTime<TMilli>;
 }
 implementation {
 
@@ -37,7 +40,8 @@ implementation {
   task void sendNextRespTask();
 
   am_addr_t myAddr() {
-    return call AMPacket.address();
+//    return call AMPacket.address();
+      return TOS_NODE_ID;
   }
 
   void applyLed(uint8_t mask) {
@@ -76,7 +80,7 @@ implementation {
     }
   }
 
-  bool enqueueResponse(my_packet_t* req, uint16_t value, uint8_t status) {
+  bool enqueueResponse(my_packet_t* req, uint16_t value, uint32_t timeValue, uint8_t status) {
     uint8_t slot = 0;
     bool ok = TRUE;
     bool kick = FALSE;
@@ -105,23 +109,19 @@ implementation {
     call Packet.clear(&respQueue[slot]);
 
     out = (my_packet_t*)call Packet.getPayload(&respQueue[slot],
-                                               sizeof(my_packet_t));
+                                              sizeof(my_packet_t));
     if (out == NULL) {
       return FALSE;
     }
 
-    out->msg_type = MSG_CMD_RESP;
-    out->cmd      = req->cmd;
-    out->seq_num  = req->seq_num;
-
-    /*
-     * TOS_NODE_ID말고 실제 AM address사용.
-     */
-    out->src      = myAddr();
-
-    out->target   = req->target;
-    out->value    = value;
-    out->status   = status;
+    out->msg_type   = MSG_CMD_RESP;
+    out->cmd        = req->cmd;
+    out->seq_num    = req->seq_num;
+    out->src        = myAddr();
+    out->target     = req->target;
+    out->value      = value;
+    out->status     = status;
+    out->time_value = timeValue;
 
     if (kick) {
       post sendNextRespTask();
@@ -188,17 +188,17 @@ implementation {
 
     switch (req->cmd) {
       case CMD_GET_LED:
-        enqueueResponse(req, ledState, STATUS_OK);
+        enqueueResponse(req, ledState, 0, STATUS_OK);
         break;
 
       case CMD_SET_LED:
         applyLed((uint8_t)req->value);
-        enqueueResponse(req, ledState, STATUS_OK);
+        enqueueResponse(req, ledState, 0, STATUS_OK);
         break;
 
       case CMD_GET_VOLTAGE:
         if (sensorBusy) {
-          enqueueResponse(req, 0, STATUS_BUSY);
+          enqueueResponse(req, 0, 0, STATUS_BUSY);
         }
         else {
           pendingReq = *req;
@@ -206,14 +206,14 @@ implementation {
 
           if (call Battery.read() != SUCCESS) {
             sensorBusy = FALSE;
-            enqueueResponse(req, 0, STATUS_ERROR);
+            enqueueResponse(req, 0, 0, STATUS_ERROR);
           }
         }
         break;
 
       case CMD_GET_TEMP:
         if (sensorBusy) {
-          enqueueResponse(req, 0, STATUS_BUSY);
+          enqueueResponse(req, 0, 0, STATUS_BUSY);
         }
         else {
           pendingReq = *req;
@@ -221,21 +221,76 @@ implementation {
 
           if (call Temperature.read() != SUCCESS) {
             sensorBusy = FALSE;
-            enqueueResponse(req, 0, STATUS_ERROR);
+            enqueueResponse(req, 0, 0, STATUS_ERROR);
           }
         }
         break;
 
       case CMD_GET_CHANNEL:
-        enqueueResponse(req, CC2420_DEF_CHANNEL, STATUS_OK);
+        enqueueResponse(req, CC2420_DEF_CHANNEL, 0, STATUS_OK);
         break;
 
       case CMD_GET_TX_POWER:
-        enqueueResponse(req, APP_TX_POWER, STATUS_OK);
+        enqueueResponse(req, APP_TX_POWER, 0, STATUS_OK);
         break;
 
+      case CMD_GET_LOCALTIME: {
+        uint32_t localTime;
+
+        localTime = call GlobalTime.getLocalTime();
+        enqueueResponse(req, 0, localTime, STATUS_OK);
+        break;
+      }
+
+      case CMD_GET_GLOBALTIME: {
+        uint32_t globalTime;
+        error_t result;
+
+        globalTime = call GlobalTime.getLocalTime();
+        result = call GlobalTime.local2Global(&globalTime);
+
+        if (result == SUCCESS) {
+          enqueueResponse(req, 1, globalTime, STATUS_OK);
+        }
+        else {
+          /*
+           * value=0 means FTSP not valid yet.
+           * time_value still carries local time for debugging.
+           */
+          enqueueResponse(req, 0, globalTime, STATUS_ERROR);
+        }
+
+        break;
+      }
+
+      case CMD_GET_FTSP_VALID: {
+        uint32_t globalTime;
+        error_t result;
+
+        globalTime = call GlobalTime.getLocalTime();
+        result = call GlobalTime.local2Global(&globalTime);
+
+        if (result == SUCCESS) {
+          enqueueResponse(req, 1, globalTime, STATUS_OK);
+        }
+        else {
+          enqueueResponse(req, 0, globalTime, STATUS_ERROR);
+        }
+
+        break;
+      }
+
+      case CMD_GET_FTSP_ROOT: {
+        uint16_t root;
+
+        root = call TimeSyncInfo.getRootID();
+
+        enqueueResponse(req, root, 0, STATUS_OK);
+        break;
+      }
+
       default:
-        enqueueResponse(req, 0, STATUS_UNKNOWN_CMD);
+        enqueueResponse(req, 0, 0, STATUS_UNKNOWN_CMD);
         break;
     }
 
@@ -246,10 +301,10 @@ implementation {
     sensorBusy = FALSE;
 
     if (result == SUCCESS) {
-      enqueueResponse(&pendingReq, data, STATUS_OK);
+      enqueueResponse(&pendingReq, data, 0, STATUS_OK);
     }
     else {
-      enqueueResponse(&pendingReq, 0, STATUS_ERROR);
+      enqueueResponse(&pendingReq, 0, 0, STATUS_ERROR);
     }
   }
 
@@ -257,10 +312,10 @@ implementation {
     sensorBusy = FALSE;
 
     if (result == SUCCESS) {
-      enqueueResponse(&pendingReq, data, STATUS_OK);
+      enqueueResponse(&pendingReq, data, 0, STATUS_OK);
     }
     else {
-      enqueueResponse(&pendingReq, 0, STATUS_ERROR);
+      enqueueResponse(&pendingReq, 0, 0, STATUS_ERROR);
     }
   }
 

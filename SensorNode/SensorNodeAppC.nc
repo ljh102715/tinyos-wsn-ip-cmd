@@ -11,6 +11,8 @@ implementation {
   components new SensirionSht11C() as Sht11C;
   components new VoltageC() as VoltageSensor;
 
+  components TimeSyncC;
+
   App.Boot -> MainC.Boot;
   App.Leds -> LedsC;
 
@@ -23,4 +25,10 @@ implementation {
 
   App.Temperature -> Sht11C.Temperature;
   App.Battery     -> VoltageSensor.Read;
+
+  App.GlobalTime   -> TimeSyncC.GlobalTime;
+  App.TimeSyncInfo -> TimeSyncC.TimeSyncInfo;
+
+  MainC.SoftwareInit -> TimeSyncC;
+  TimeSyncC.Boot     -> MainC.Boot;
 }
