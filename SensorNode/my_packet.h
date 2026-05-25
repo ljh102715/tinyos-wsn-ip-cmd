@@ -18,12 +18,17 @@ enum {
   CMD_GET_LOCALTIME  = 7,
   CMD_GET_GLOBALTIME = 8,
   CMD_GET_FTSP_VALID = 9,
-  CMD_GET_FTSP_ROOT = 10,
+  CMD_GET_FTSP_ROOT  = 10,
+
+  CMD_GET_EVENTS     = 11,
+  CMD_CLEAR_EVENTS   = 12,
 
   STATUS_OK          = 0,
   STATUS_ERROR       = 1,
   STATUS_BUSY        = 2,
   STATUS_UNKNOWN_CMD = 3,
+  STATUS_DONE        = 4,
+  STATUS_EMPTY       = 5,
 };
 
 typedef nx_struct my_packet {
@@ -36,6 +41,12 @@ typedef nx_struct my_packet {
   nx_uint8_t  status;
 
   nx_uint32_t time_value;
+
+  nx_uint8_t  event_index;
+  nx_uint8_t  event_count;
+  nx_uint16_t event_owner;
+  nx_uint16_t event_id;
+  nx_uint16_t event_value;
 } my_packet_t;
 
 #endif

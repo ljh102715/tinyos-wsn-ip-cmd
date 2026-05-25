@@ -12,6 +12,7 @@ implementation {
   components new VoltageC() as VoltageSensor;
 
   components TimeSyncC;
+  components UserButtonC;
 
   App.Boot -> MainC.Boot;
   App.Leds -> LedsC;
@@ -28,6 +29,8 @@ implementation {
 
   App.GlobalTime   -> TimeSyncC.GlobalTime;
   App.TimeSyncInfo -> TimeSyncC.TimeSyncInfo;
+
+  App.Button -> UserButtonC.Notify;
 
   MainC.SoftwareInit -> TimeSyncC;
   TimeSyncC.Boot     -> MainC.Boot;
