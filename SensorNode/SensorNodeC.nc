@@ -1,158 +1,298 @@
-#undef TOS_NODE_ID
-#define TOS_NODE_ID 3
-
-#include "Timer.h"
+#include "AM.h"
 #include "my_packet.h"
 
 module SensorNodeC {
   uses interface Boot;
   uses interface Leds;
-  uses interface Timer<TMilli> as Timer0;
 
   uses interface SplitControl as AMControl;
+  uses interface AMPacket;
+  uses interface Receive as RadioReceive;
   uses interface AMSend;
   uses interface Packet;
 
   uses interface Read<uint16_t> as Temperature;
   uses interface Read<uint16_t> as Battery;
-  uses interface LocalTime<TMilli> as LocalTime;
-  uses interface GlobalTime<TMilli> as GlobalTime;
-  uses interface TimeSyncInfo;
 }
 implementation {
 
-  message_t txMsg;
-  my_packet_t sample;
+  enum {
+    RESP_QUEUE_LEN = 8
+  };
+
+  message_t respQueue[RESP_QUEUE_LEN];
+
+  uint8_t qHead = 0;
+  uint8_t qTail = 0;
+  uint8_t qSize = 0;
 
   bool radioReady = FALSE;
-  bool sending = FALSE;
-  bool sensing = FALSE;
+  bool radioBusy  = FALSE;
+  bool sensorBusy = FALSE;
 
-  uint16_t seq_num = 0;
+  uint8_t ledState = 0;
 
-  void captureSampleTime() {
-    uint32_t localTs;
-    uint32_t globalTs;
+  my_packet_t pendingReq;
 
-    localTs = call LocalTime.get();
-    globalTs = localTs;
+  task void sendNextRespTask();
 
-    sample.local_timestamp  = localTs;
-    sample.global_timestamp = 0xFFFFFFFFUL;
-    sample.ftsp_valid       = 0;
-    sample.ftsp_root_id     = call TimeSyncInfo.getRootID();
+  am_addr_t myAddr() {
+    return call AMPacket.address();
+  }
 
-    if (call GlobalTime.local2Global(&globalTs) == SUCCESS) {
-      sample.global_timestamp = globalTs;
-      sample.ftsp_valid = 1;
+  void applyLed(uint8_t mask) {
+    ledState = mask & 0x07;
+
+    /*
+     * LED bit mapping:
+     * red   = 4
+     * green = 2
+     * blue  = 1
+     *
+     * TelosB Leds:
+     * led0 = red
+     * led1 = green
+     * led2 = blue
+     */
+    if (ledState & 4) {
+      call Leds.led0On();
+    }
+    else {
+      call Leds.led0Off();
+    }
+
+    if (ledState & 2) {
+      call Leds.led1On();
+    }
+    else {
+      call Leds.led1Off();
+    }
+
+    if (ledState & 1) {
+      call Leds.led2On();
+    }
+    else {
+      call Leds.led2Off();
     }
   }
 
-  void sendPacket() {
-    my_packet_t* payload;
+  bool enqueueResponse(my_packet_t* req, uint16_t value, uint8_t status) {
+    uint8_t slot = 0;
+    bool ok = TRUE;
+    bool kick = FALSE;
+    my_packet_t* out;
 
-    if (!radioReady || sending) {
-      sensing = FALSE;
-      return;
+    atomic {
+      if (qSize >= RESP_QUEUE_LEN) {
+        ok = FALSE;
+      }
+      else {
+        slot = qHead;
+        qHead = (qHead + 1) % RESP_QUEUE_LEN;
+        qSize++;
+
+        if (radioReady && !radioBusy) {
+          radioBusy = TRUE;
+          kick = TRUE;
+        }
+      }
     }
 
-    payload = (my_packet_t*)call Packet.getPayload(&txMsg, sizeof(my_packet_t));
-    if (payload == NULL) {
-      sensing = FALSE;
-      return;
+    if (!ok) {
+      return FALSE;
     }
 
-    *payload = sample;
+    call Packet.clear(&respQueue[slot]);
 
-    if (call AMSend.send(BASE_STATION_ADDR, &txMsg, sizeof(my_packet_t)) == SUCCESS) {
-      sending = TRUE;
-      seq_num++;
+    out = (my_packet_t*)call Packet.getPayload(&respQueue[slot],
+                                               sizeof(my_packet_t));
+    if (out == NULL) {
+      return FALSE;
     }
 
-    sensing = FALSE;
+    out->msg_type = MSG_CMD_RESP;
+    out->cmd      = req->cmd;
+    out->seq_num  = req->seq_num;
+
+    /*
+     * TOS_NODE_ID말고 실제 AM address사용.
+     */
+    out->src      = myAddr();
+
+    out->target   = req->target;
+    out->value    = value;
+    out->status   = status;
+
+    if (kick) {
+      post sendNextRespTask();
+    }
+
+    return TRUE;
   }
 
   event void Boot.booted() {
-    seq_num = 0;
+    /*
+     * 부팅 시 실제 AM address LED로 표시.
+     */
+    applyLed(myAddr() & 0x07);
+
     call AMControl.start();
   }
 
   event void AMControl.startDone(error_t err) {
+    bool kick = FALSE;
+
     if (err == SUCCESS) {
-      radioReady = TRUE;
-      call Timer0.startPeriodic(SAMPLE_PERIOD_MS);
+      atomic {
+        radioReady = TRUE;
+
+        if (qSize > 0 && !radioBusy) {
+          radioBusy = TRUE;
+          kick = TRUE;
+        }
+      }
+
+      if (kick) {
+        post sendNextRespTask();
+      }
     }
     else {
       call AMControl.start();
     }
   }
 
-  event void AMControl.stopDone(error_t err) {
-  }
+  event void AMControl.stopDone(error_t err) { }
 
-  event void Timer0.fired() {
-    if (!radioReady || sending || sensing) {
-      return;
+  event message_t* RadioReceive.receive(message_t* msg, void* payload, uint8_t len) {
+    my_packet_t* req;
+    am_addr_t addr;
+
+    if (len != sizeof(my_packet_t)) {
+      return msg;
     }
 
-    sensing = TRUE;
+    req = (my_packet_t*)payload;
 
-    sample.node_id = TOS_NODE_ID;
-    sample.seq_num = seq_num;
+    if (req->msg_type != MSG_CMD_REQ) {
+      return msg;
+    }
+
+    addr = myAddr();
 
     /*
-     * Capture sensing timestamp just before starting sensor reads.
-     * local_timestamp  : local clock since node boot
-     * global_timestamp : FTSP global time if synchronized
+     * TOS_NODE_ID말고 실제 AM address 기준으로 target 확인.
      */
-    captureSampleTime();
-
-    sample.temperature   = 0xFFFF;
-    sample.battery_level = 0xFFFF;
-
-    call Leds.led0Toggle();
-
-    if (call Temperature.read() != SUCCESS) {
-      sensing = FALSE;
+    if (req->target != addr && req->target != AM_BROADCAST_ADDR) {
+      return msg;
     }
+
+    switch (req->cmd) {
+      case CMD_GET_LED:
+        enqueueResponse(req, ledState, STATUS_OK);
+        break;
+
+      case CMD_SET_LED:
+        applyLed((uint8_t)req->value);
+        enqueueResponse(req, ledState, STATUS_OK);
+        break;
+
+      case CMD_GET_VOLTAGE:
+        if (sensorBusy) {
+          enqueueResponse(req, 0, STATUS_BUSY);
+        }
+        else {
+          pendingReq = *req;
+          sensorBusy = TRUE;
+
+          if (call Battery.read() != SUCCESS) {
+            sensorBusy = FALSE;
+            enqueueResponse(req, 0, STATUS_ERROR);
+          }
+        }
+        break;
+
+      case CMD_GET_TEMP:
+        if (sensorBusy) {
+          enqueueResponse(req, 0, STATUS_BUSY);
+        }
+        else {
+          pendingReq = *req;
+          sensorBusy = TRUE;
+
+          if (call Temperature.read() != SUCCESS) {
+            sensorBusy = FALSE;
+            enqueueResponse(req, 0, STATUS_ERROR);
+          }
+        }
+        break;
+
+      case CMD_GET_CHANNEL:
+        enqueueResponse(req, CC2420_DEF_CHANNEL, STATUS_OK);
+        break;
+
+      case CMD_GET_TX_POWER:
+        enqueueResponse(req, APP_TX_POWER, STATUS_OK);
+        break;
+
+      default:
+        enqueueResponse(req, 0, STATUS_UNKNOWN_CMD);
+        break;
+    }
+
+    return msg;
   }
 
-  event void Temperature.readDone(error_t result, uint16_t val) {
-    if (!sensing) {
-      return;
-    }
+  event void Battery.readDone(error_t result, uint16_t data) {
+    sensorBusy = FALSE;
 
     if (result == SUCCESS) {
-      sample.temperature = val;
+      enqueueResponse(&pendingReq, data, STATUS_OK);
     }
-
-    if (call Battery.read() != SUCCESS) {
-      sendPacket();
+    else {
+      enqueueResponse(&pendingReq, 0, STATUS_ERROR);
     }
   }
 
-  event void Battery.readDone(error_t result, uint16_t val) {
-    if (!sensing) {
-      return;
-    }
+  event void Temperature.readDone(error_t result, uint16_t data) {
+    sensorBusy = FALSE;
 
     if (result == SUCCESS) {
-      sample.battery_level = val;
+      enqueueResponse(&pendingReq, data, STATUS_OK);
     }
-
-    sendPacket();
+    else {
+      enqueueResponse(&pendingReq, 0, STATUS_ERROR);
+    }
   }
 
-  event void AMSend.sendDone(message_t* msg, error_t error) {
-    if (msg == &txMsg) {
-      sending = FALSE;
+  task void sendNextRespTask() {
+    uint8_t slot;
 
-      if (error == SUCCESS) {
-        call Leds.led1Toggle();
+    atomic {
+      if (!radioReady || qSize == 0) {
+        radioBusy = FALSE;
+        return;
       }
-      else {
-        call Leds.led2Toggle();
+
+      slot = qTail;
+    }
+
+    if (call AMSend.send(BASE_STATION_ADDR,
+                         &respQueue[slot],
+                         sizeof(my_packet_t)) != SUCCESS) {
+      post sendNextRespTask();
+    }
+  }
+
+  event void AMSend.sendDone(message_t* msg, error_t err) {
+    if (err == SUCCESS) {
+      atomic {
+        if (qSize > 0 && msg == &respQueue[qTail]) {
+          qTail = (qTail + 1) % RESP_QUEUE_LEN;
+          qSize--;
+        }
       }
     }
+
+    post sendNextRespTask();
   }
 }
