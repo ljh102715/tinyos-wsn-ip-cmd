@@ -23,6 +23,9 @@ enum {
   CMD_GET_EVENTS     = 11,
   CMD_CLEAR_EVENTS   = 12,
 
+  CMD_NODE_HELLO      = 13,
+  CMD_GET_NEXT_ALIVE  = 14,
+
   STATUS_OK          = 0,
   STATUS_ERROR       = 1,
   STATUS_BUSY        = 2,

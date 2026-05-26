@@ -10,6 +10,7 @@ implementation {
 
   components new SensirionSht11C() as Sht11C;
   components new VoltageC() as VoltageSensor;
+  components new TimerMilliC() as HelloTimer;
 
   components TimeSyncC;
   components UserButtonC;
@@ -31,6 +32,9 @@ implementation {
   App.TimeSyncInfo -> TimeSyncC.TimeSyncInfo;
 
   App.Button -> UserButtonC.Notify;
+
+  App.HelloTimer -> HelloTimer;
+
 
   MainC.SoftwareInit -> TimeSyncC;
   TimeSyncC.Boot     -> MainC.Boot;

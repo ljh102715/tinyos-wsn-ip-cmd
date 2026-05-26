@@ -19,13 +19,17 @@ module SensorNodeC {
   uses interface GlobalTime<TMilli>;
 
   uses interface Notify<button_state_t> as Button;
+  uses interface Timer<TMilli> as HelloTimer;
 }
 implementation {
 
   enum {
     RESP_QUEUE_LEN = 12,
     EVENT_STORE_SIZE = 5,
-    BUTTON_EVENT_VALUE = 1
+    BUTTON_EVENT_VALUE = 1,
+    NUM_NODES = 4,
+    HELLO_PERIOD_MS = 5000,
+    HELLO_TIMEOUT_MS = 15000
   };
 
   typedef struct event_record {
@@ -37,6 +41,7 @@ implementation {
   } event_record_t;
 
   message_t respQueue[RESP_QUEUE_LEN];
+  am_addr_t respDest[RESP_QUEUE_LEN];
 
   uint8_t qHead = 0;
   uint8_t qTail = 0;
@@ -55,14 +60,26 @@ implementation {
   uint8_t eventCount = 0;
   uint16_t localEventSeq = 0;
 
+  /*
+   * Lightweight membership state.
+   * To save memory, each node stores only one membership entry:
+   * the closest alive node after itself in the logical ring.
+   */
+  uint16_t nextAliveNode = 0;
+  uint32_t nextAliveLastSeen = 0;
+
   task void sendNextRespTask();
 
   am_addr_t myAddr() {
-    return call AMPacket.address();   // command/radio routing용
+    return call AMPacket.address();   // command/radio routing
   }
 
   uint16_t myNodeId() {
-    return TOS_NODE_ID;               // FTSP identity/debug/event owner용
+    return TOS_NODE_ID;               // FTSP identity / event owner
+  }
+
+  uint32_t getLocalTimeNow() {
+    return call GlobalTime.getLocalTime();
   }
 
   uint32_t getCurrentGlobalTime() {
@@ -77,6 +94,71 @@ implementation {
     }
 
     return 0;
+  }
+
+  bool validNodeId(uint16_t nodeId) {
+    return nodeId >= 1 && nodeId <= NUM_NODES;
+  }
+
+  uint8_t ringDistance(uint16_t from, uint16_t to) {
+    if (!validNodeId(from) || !validNodeId(to) || from == to) {
+      return 0;
+    }
+
+    if (to > from) {
+      return to - from;
+    }
+
+    return NUM_NODES - from + to;
+  }
+
+  bool nextAliveIsValid() {
+    uint32_t now;
+
+    if (!validNodeId(nextAliveNode)) {
+      return FALSE;
+    }
+
+    now = getLocalTimeNow();
+
+    if (now - nextAliveLastSeen > HELLO_TIMEOUT_MS) {
+      nextAliveNode = 0;
+      nextAliveLastSeen = 0;
+      return FALSE;
+    }
+
+    return TRUE;
+  }
+
+  void updateNextAlive(uint16_t candidate) {
+    uint8_t candDist;
+    uint8_t curDist;
+
+    if (!validNodeId(candidate) || candidate == myNodeId()) {
+      return;
+    }
+
+    /* Expire stale cached membership before comparing candidates. */
+    nextAliveIsValid();
+
+    candDist = ringDistance(myNodeId(), candidate);
+
+    if (!validNodeId(nextAliveNode)) {
+      nextAliveNode = candidate;
+      nextAliveLastSeen = getLocalTimeNow();
+      return;
+    }
+
+    curDist = ringDistance(myNodeId(), nextAliveNode);
+
+    /* Keep only the closest alive successor in the logical ring. */
+    if (candDist < curDist) {
+      nextAliveNode = candidate;
+    }
+
+    if (candidate == nextAliveNode) {
+      nextAliveLastSeen = getLocalTimeNow();
+    }
   }
 
   void applyLed(uint8_t mask) {
@@ -115,7 +197,7 @@ implementation {
     }
   }
 
-  bool enqueueResponse(my_packet_t* req, uint16_t value, uint32_t timeValue, uint8_t status) {
+  bool enqueuePacketTo(am_addr_t dest, my_packet_t* outPkt) {
     uint8_t slot = 0;
     bool ok = TRUE;
     bool kick = FALSE;
@@ -149,138 +231,102 @@ implementation {
       return FALSE;
     }
 
-    out->msg_type   = MSG_CMD_RESP;
-    out->cmd        = req->cmd;
-    out->seq_num    = req->seq_num;
-    out->src        = myAddr();
-    out->target     = req->target;
-    out->value      = value;
-    out->status     = status;
-    out->time_value = timeValue;
-
-    out->event_index = 0;
-    out->event_count = 0;
-    out->event_owner = 0;
-    out->event_id = 0;
-    out->event_value = 0;
+    *out = *outPkt;
+    respDest[slot] = dest;
 
     if (kick) {
       post sendNextRespTask();
     }
 
     return TRUE;
+  }
+
+  bool enqueueResponse(my_packet_t* req, uint16_t value, uint32_t timeValue, uint8_t status) {
+    my_packet_t out;
+
+    out.msg_type   = MSG_CMD_RESP;
+    out.cmd        = req->cmd;
+    out.seq_num    = req->seq_num;
+    out.src        = myAddr();
+    out.target     = req->target;
+    out.value      = value;
+    out.status     = status;
+    out.time_value = timeValue;
+
+    out.event_index = 0;
+    out.event_count = 0;
+    out.event_owner = 0;
+    out.event_id = 0;
+    out.event_value = 0;
+
+    return enqueuePacketTo(BASE_STATION_ADDR, &out);
   }
 
   bool enqueueEventResponse(my_packet_t* req, uint8_t index, event_record_t* ev) {
-    uint8_t slot = 0;
-    bool ok = TRUE;
-    bool kick = FALSE;
-    my_packet_t* out;
+    my_packet_t out;
 
-    atomic {
-      if (qSize >= RESP_QUEUE_LEN) {
-        ok = FALSE;
-      }
-      else {
-        slot = qHead;
-        qHead = (qHead + 1) % RESP_QUEUE_LEN;
-        qSize++;
+    out.msg_type = MSG_CMD_RESP;
+    out.cmd = CMD_GET_EVENTS;
+    out.seq_num = req->seq_num;
+    out.src = myAddr();
+    out.target = req->target;
+    out.value = ev->value;
+    out.status = STATUS_OK;
+    out.time_value = ev->global_time;
 
-        if (radioReady && !radioBusy) {
-          radioBusy = TRUE;
-          kick = TRUE;
-        }
-      }
-    }
+    out.event_index = index;
+    out.event_count = eventCount;
+    out.event_owner = ev->owner;
+    out.event_id = ev->event_id;
+    out.event_value = ev->value;
 
-    if (!ok) {
-      return FALSE;
-    }
-
-    call Packet.clear(&respQueue[slot]);
-
-    out = (my_packet_t*)call Packet.getPayload(&respQueue[slot],
-                                               sizeof(my_packet_t));
-    if (out == NULL) {
-      return FALSE;
-    }
-
-    out->msg_type = MSG_CMD_RESP;
-    out->cmd = CMD_GET_EVENTS;
-    out->seq_num = req->seq_num;
-    out->src = myAddr();
-    out->target = req->target;
-    out->value = ev->value;
-    out->status = STATUS_OK;
-    out->time_value = ev->global_time;
-
-    out->event_index = index;
-    out->event_count = eventCount;
-    out->event_owner = ev->owner;
-    out->event_id = ev->event_id;
-    out->event_value = ev->value;
-
-    if (kick) {
-      post sendNextRespTask();
-    }
-
-    return TRUE;
+    return enqueuePacketTo(BASE_STATION_ADDR, &out);
   }
 
   bool enqueueEmptyEventsResponse(my_packet_t* req) {
-    uint8_t slot = 0;
-    bool ok = TRUE;
-    bool kick = FALSE;
-    my_packet_t* out;
+    my_packet_t out;
 
-    atomic {
-      if (qSize >= RESP_QUEUE_LEN) {
-        ok = FALSE;
-      }
-      else {
-        slot = qHead;
-        qHead = (qHead + 1) % RESP_QUEUE_LEN;
-        qSize++;
+    out.msg_type = MSG_CMD_RESP;
+    out.cmd = CMD_GET_EVENTS;
+    out.seq_num = req->seq_num;
+    out.src = myAddr();
+    out.target = req->target;
+    out.value = 0;
+    out.status = STATUS_EMPTY;
+    out.time_value = 0;
 
-        if (radioReady && !radioBusy) {
-          radioBusy = TRUE;
-          kick = TRUE;
-        }
-      }
-    }
+    out.event_index = 0;
+    out.event_count = 0;
+    out.event_owner = 0;
+    out.event_id = 0;
+    out.event_value = 0;
 
-    if (!ok) {
-      return FALSE;
-    }
+    return enqueuePacketTo(BASE_STATION_ADDR, &out);
+  }
 
-    call Packet.clear(&respQueue[slot]);
+  void sendHello() {
+    my_packet_t out;
 
-    out = (my_packet_t*)call Packet.getPayload(&respQueue[slot],
-                                               sizeof(my_packet_t));
-    if (out == NULL) {
-      return FALSE;
-    }
+    out.msg_type = MSG_CMD_REQ;
+    out.cmd = CMD_NODE_HELLO;
+    out.seq_num = 0;
+    out.src = myAddr();
+    out.target = AM_BROADCAST_ADDR;
+    out.value = myNodeId();
+    out.status = 0;
+    out.time_value = getCurrentGlobalTime();
 
-    out->msg_type = MSG_CMD_RESP;
-    out->cmd = CMD_GET_EVENTS;
-    out->seq_num = req->seq_num;
-    out->src = myAddr();
-    out->target = req->target;
-    out->value = 0;
-    out->status = STATUS_EMPTY;
-    out->time_value = 0;
+    out.event_index = 0;
+    out.event_count = 0;
+    out.event_owner = 0;
+    out.event_id = 0;
+    out.event_value = 0;
 
-    out->event_index = 0;
-    out->event_count = 0;
-    out->event_owner = 0;
-    out->event_id = 0;
-    out->event_value = 0;
+    enqueuePacketTo(AM_BROADCAST_ADDR, &out);
+  }
 
-    if (kick) {
-      post sendNextRespTask();
-    }
-
-    return TRUE;
+  void handleNodeHello(my_packet_t* pkt) {
+    updateNextAlive(pkt->value);
   }
 
   void clearEvents() {
@@ -317,7 +363,9 @@ implementation {
       eventCount++;
     }
 
-    /* Button event stored: visual debug indicator. */
+    /*
+     * Button event stored: visual debug indicator.
+     */
     call Leds.led0Toggle();
   }
 
@@ -356,6 +404,11 @@ implementation {
 
     call Button.enable();
     call AMControl.start();
+
+    /*
+     * Stagger periods slightly by node ID to reduce repeated collisions.
+     */
+    call HelloTimer.startPeriodic(HELLO_PERIOD_MS + (myNodeId() * 137));
   }
 
   event void AMControl.startDone(error_t err) {
@@ -382,6 +435,12 @@ implementation {
 
   event void AMControl.stopDone(error_t err) { }
 
+  event void HelloTimer.fired() {
+    if (radioReady) {
+      sendHello();
+    }
+  }
+
   event message_t* RadioReceive.receive(message_t* msg, void* payload, uint8_t len) {
     my_packet_t* req;
     am_addr_t addr;
@@ -396,10 +455,15 @@ implementation {
       return msg;
     }
 
-    addr = myAddr();
+    /*
+     * HELLO is broadcast membership traffic and should be accepted by all nodes.
+     */
+    if (req->cmd != CMD_NODE_HELLO) {
+      addr = myAddr();
 
-    if (req->target != addr && req->target != AM_BROADCAST_ADDR) {
-      return msg;
+      if (req->target != addr && req->target != AM_BROADCAST_ADDR) {
+        return msg;
+      }
     }
 
     switch (req->cmd) {
@@ -510,6 +574,15 @@ implementation {
         enqueueResponse(req, 0, 0, STATUS_OK);
         break;
 
+      case CMD_NODE_HELLO:
+        handleNodeHello(req);
+        break;
+
+      case CMD_GET_NEXT_ALIVE:
+        nextAliveIsValid();
+        enqueueResponse(req, nextAliveNode, 0, STATUS_OK);
+        break;
+
       default:
         enqueueResponse(req, 0, 0, STATUS_UNKNOWN_CMD);
         break;
@@ -558,7 +631,7 @@ implementation {
       slot = qTail;
     }
 
-    if (call AMSend.send(BASE_STATION_ADDR,
+    if (call AMSend.send(respDest[slot],
                          &respQueue[slot],
                          sizeof(my_packet_t)) != SUCCESS) {
       post sendNextRespTask();
