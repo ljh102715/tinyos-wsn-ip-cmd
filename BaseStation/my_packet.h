@@ -3,7 +3,7 @@
 
 enum {
   AM_MY_PACKET       = 0x93,
-  BASE_STATION_ADDR  = 0,
+  BASE_STATION_ADDR  = 5,
 
   MSG_CMD_REQ        = 1,
   MSG_CMD_RESP       = 2,
@@ -25,6 +25,7 @@ enum {
 
   CMD_NODE_HELLO      = 13,
   CMD_GET_NEXT_ALIVE  = 14,
+  CMD_EVENT_FORWARD   = 15,
 
   STATUS_OK          = 0,
   STATUS_ERROR       = 1,

@@ -56,7 +56,6 @@ implementation {
   my_packet_t pendingReq;
 
   event_record_t eventStore[EVENT_STORE_SIZE];
-  uint8_t eventHead = 0;
   uint8_t eventCount = 0;
   uint16_t localEventSeq = 0;
 
@@ -159,6 +158,100 @@ implementation {
     if (candidate == nextAliveNode) {
       nextAliveLastSeen = getLocalTimeNow();
     }
+  }
+
+  am_addr_t getForwardDest() {
+    if (nextAliveIsValid()) {
+      return nextAliveNode;
+    }
+
+    /*
+     * No known alive successor. Drop forwarding for now.
+     * Future work: pending queue + ACK/retry.
+     */
+    return 0;
+  }
+
+  bool isOlder(event_record_t* a, event_record_t* b) {
+    if (a->global_time < b->global_time) {
+      return TRUE;
+    }
+    if (a->global_time > b->global_time) {
+      return FALSE;
+    }
+
+    /*
+     * Fallback tie-breaker. event_id is only owner-local, but this is enough
+     * for deterministic eviction when global timestamps are equal.
+     */
+    return a->event_id < b->event_id;
+  }
+
+  void copyEventToSlot(uint8_t slot, event_record_t* ev) {
+    eventStore[slot].valid = TRUE;
+    eventStore[slot].owner = ev->owner;
+    eventStore[slot].event_id = ev->event_id;
+    eventStore[slot].global_time = ev->global_time;
+    eventStore[slot].value = ev->value;
+  }
+
+  int8_t findFreeSlot() {
+    uint8_t i;
+
+    for (i = 0; i < EVENT_STORE_SIZE; i++) {
+      if (!eventStore[i].valid) {
+        return i;
+      }
+    }
+
+    return -1;
+  }
+
+  int8_t findOldestForeignSlot() {
+    uint8_t i;
+    int8_t candidate = -1;
+
+    for (i = 0; i < EVENT_STORE_SIZE; i++) {
+      if (eventStore[i].valid && eventStore[i].owner != myNodeId()) {
+        if (candidate < 0 || isOlder(&eventStore[i], &eventStore[(uint8_t)candidate])) {
+          candidate = i;
+        }
+      }
+    }
+
+    return candidate;
+  }
+
+  int8_t findOldestLocalSlot() {
+    uint8_t i;
+    int8_t candidate = -1;
+
+    for (i = 0; i < EVENT_STORE_SIZE; i++) {
+      if (eventStore[i].valid && eventStore[i].owner == myNodeId()) {
+        if (candidate < 0 || isOlder(&eventStore[i], &eventStore[(uint8_t)candidate])) {
+          candidate = i;
+        }
+      }
+    }
+
+    return candidate;
+  }
+
+  int8_t findOlderForeignThan(event_record_t* incoming) {
+    uint8_t i;
+    int8_t candidate = -1;
+
+    for (i = 0; i < EVENT_STORE_SIZE; i++) {
+      if (eventStore[i].valid && eventStore[i].owner != myNodeId()) {
+        if (isOlder(&eventStore[i], incoming)) {
+          if (candidate < 0 || isOlder(&eventStore[i], &eventStore[(uint8_t)candidate])) {
+            candidate = i;
+          }
+        }
+      }
+    }
+
+    return candidate;
   }
 
   void applyLed(uint8_t mask) {
@@ -304,6 +397,48 @@ implementation {
     return enqueuePacketTo(BASE_STATION_ADDR, &out);
   }
 
+  bool enqueueForwardEvent(event_record_t* ev, bool allowOwnEventForward) {
+    my_packet_t out;
+    am_addr_t dest;
+
+    /*
+     * If a forwarded event returns to its owner, the ring has no available
+     * storage for that event. Drop it to prevent infinite forwarding.
+     *
+     * Local eviction is the only case where a node may forward its own old event.
+     */
+    if (!allowOwnEventForward && ev->owner == myNodeId()) {
+      return TRUE;
+    }
+
+    dest = getForwardDest();
+
+    if (dest == 0) {
+      /*
+       * No known alive successor. Drop for now.
+       * Future work: pending queue + ACK/retry.
+       */
+      return TRUE;
+    }
+
+    out.msg_type = MSG_CMD_REQ;
+    out.cmd = CMD_EVENT_FORWARD;
+    out.seq_num = ev->event_id;
+    out.src = myAddr();
+    out.target = dest;
+    out.value = ev->value;
+    out.status = 0;
+    out.time_value = ev->global_time;
+
+    out.event_index = 0;
+    out.event_count = 0;
+    out.event_owner = ev->owner;
+    out.event_id = ev->event_id;
+    out.event_value = ev->value;
+
+    return enqueuePacketTo(dest, &out);
+  }
+
   void sendHello() {
     my_packet_t out;
 
@@ -340,38 +475,105 @@ implementation {
       eventStore[i].value = 0;
     }
 
-    eventHead = 0;
     eventCount = 0;
   }
 
-  void storeLocalButtonEvent() {
-    uint8_t slot;
+  void storeLocalEvent(uint16_t value) {
+    event_record_t incoming;
+    event_record_t evicted;
+    int8_t slot;
+    int8_t victim;
 
     localEventSeq++;
 
-    slot = eventHead;
+    incoming.valid = TRUE;
+    incoming.owner = myNodeId();
+    incoming.event_id = localEventSeq;
+    incoming.global_time = getCurrentGlobalTime();
+    incoming.value = value;
 
-    eventStore[slot].valid = TRUE;
-    eventStore[slot].owner = myNodeId();
-    eventStore[slot].event_id = localEventSeq;
-    eventStore[slot].global_time = getCurrentGlobalTime();
-    eventStore[slot].value = BUTTON_EVENT_VALUE;
-
-    eventHead = (eventHead + 1) % EVENT_STORE_SIZE;
-
-    if (eventCount < EVENT_STORE_SIZE) {
-      eventCount++;
+    slot = findFreeSlot();
+    if (slot >= 0) {
+      copyEventToSlot((uint8_t)slot, &incoming);
+      if (eventCount < EVENT_STORE_SIZE) {
+        eventCount++;
+      }
+      return;
     }
 
     /*
-     * Button event stored: visual debug indicator.
+     * Local recent event has the highest priority.
+     * If there is any foreign event, evict the oldest foreign event first.
+     * Otherwise, evict the oldest local event.
      */
-    call Leds.led0Toggle();
+    victim = findOldestForeignSlot();
+    if (victim < 0) {
+      victim = findOldestLocalSlot();
+    }
+
+    if (victim >= 0) {
+      evicted = eventStore[(uint8_t)victim];
+      copyEventToSlot((uint8_t)victim, &incoming);
+
+      /*
+       * If all stored events were local, the evicted event is also local.
+       * It is allowed to leave its owner once; if it later returns, it is dropped.
+       */
+      enqueueForwardEvent(&evicted, TRUE);
+    }
+  }
+
+  void handleIncomingForwardEvent(my_packet_t* pkt) {
+    event_record_t incoming;
+    event_record_t evicted;
+    int8_t slot;
+    int8_t victim;
+
+    incoming.valid = TRUE;
+    incoming.owner = pkt->event_owner;
+    incoming.event_id = pkt->event_id;
+    incoming.global_time = pkt->time_value;
+    incoming.value = pkt->event_value;
+
+    /*
+     * Event returned to its owner: no storage was available in the ring.
+     */
+    if (incoming.owner == myNodeId()) {
+      return;
+    }
+
+    slot = findFreeSlot();
+    if (slot >= 0) {
+      copyEventToSlot((uint8_t)slot, &incoming);
+      if (eventCount < EVENT_STORE_SIZE) {
+        eventCount++;
+      }
+      return;
+    }
+
+    /*
+     * Foreign event reception policy:
+     * - Store incoming only if this node has an older foreign event.
+     * - Never evict local events for a foreign incoming event.
+     */
+    victim = findOlderForeignThan(&incoming);
+
+    if (victim >= 0) {
+      evicted = eventStore[(uint8_t)victim];
+      copyEventToSlot((uint8_t)victim, &incoming);
+      enqueueForwardEvent(&evicted, FALSE);
+    }
+    else {
+      enqueueForwardEvent(&incoming, FALSE);
+    }
+  }
+
+  void storeLocalButtonEvent() {
+    storeLocalEvent(BUTTON_EVENT_VALUE);
   }
 
   void sendStoredEvents(my_packet_t* req) {
     uint8_t i;
-    uint8_t idx;
     uint8_t sent = 0;
 
     if (eventCount == 0) {
@@ -379,21 +581,9 @@ implementation {
       return;
     }
 
-    /*
-     * eventHead is the next write position.
-     * If the buffer is full, eventHead is also the oldest record position.
-     * If the buffer is not full, records are stored from index 0.
-     */
     for (i = 0; i < EVENT_STORE_SIZE; i++) {
-      if (eventCount == EVENT_STORE_SIZE) {
-        idx = (eventHead + i) % EVENT_STORE_SIZE;
-      }
-      else {
-        idx = i;
-      }
-
-      if (eventStore[idx].valid) {
-        enqueueEventResponse(req, sent, &eventStore[idx]);
+      if (eventStore[i].valid) {
+        enqueueEventResponse(req, sent, &eventStore[i]);
         sent++;
       }
     }
@@ -457,6 +647,7 @@ implementation {
 
     /*
      * HELLO is broadcast membership traffic and should be accepted by all nodes.
+     * Other commands are target-filtered.
      */
     if (req->cmd != CMD_NODE_HELLO) {
       addr = myAddr();
@@ -581,6 +772,10 @@ implementation {
       case CMD_GET_NEXT_ALIVE:
         nextAliveIsValid();
         enqueueResponse(req, nextAliveNode, 0, STATUS_OK);
+        break;
+
+      case CMD_EVENT_FORWARD:
+        handleIncomingForwardEvent(req);
         break;
 
       default:
