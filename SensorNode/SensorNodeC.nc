@@ -20,6 +20,7 @@ module SensorNodeC {
 
   uses interface Notify<button_state_t> as Button;
   uses interface Timer<TMilli> as HelloTimer;
+  uses interface Timer<TMilli> as GetEventsRespTimer;
 }
 implementation {
 
@@ -29,7 +30,8 @@ implementation {
     BUTTON_EVENT_VALUE = 1,
     NUM_NODES = 4,
     HELLO_PERIOD_MS = 5000,
-    HELLO_TIMEOUT_MS = 15000
+    HELLO_TIMEOUT_MS = 15000,
+    GET_EVENTS_SLOT_MS = 100
   };
 
   typedef struct event_record {
@@ -50,11 +52,13 @@ implementation {
   bool radioReady = FALSE;
   bool radioBusy  = FALSE;
   bool sensorBusy = FALSE;
-
+  bool getEventsRespPending = FALSE;
+  
   uint8_t ledState = 0;
 
   my_packet_t pendingReq;
-
+  my_packet_t pendingGetEventsReq;
+  
   event_record_t eventStore[EVENT_STORE_SIZE];
   uint8_t eventCount = 0;
   uint16_t localEventSeq = 0;
@@ -757,7 +761,17 @@ implementation {
       }
 
       case CMD_GET_EVENTS:
-        sendStoredEvents(req);
+        if (req->target == AM_BROADCAST_ADDR) {
+          pendingGetEventsReq = *req;
+          getEventsRespPending = TRUE;
+
+          call GetEventsRespTimer.startOneShot(
+            ((uint32_t)myNodeId()) * GET_EVENTS_SLOT_MS
+          );
+        }
+        else {
+          sendStoredEvents(req);
+        }
         break;
 
       case CMD_CLEAR_EVENTS:
@@ -811,6 +825,13 @@ implementation {
   event void Button.notify(button_state_t state) {
     if (state == BUTTON_PRESSED) {
       storeLocalButtonEvent();
+    }
+  }
+
+  event void GetEventsRespTimer.fired() {
+    if (getEventsRespPending) {
+      getEventsRespPending = FALSE;
+      sendStoredEvents(&pendingGetEventsReq);
     }
   }
 
