@@ -679,120 +679,60 @@ def collect_event_responses(
 
     return results_by_holder
 
-def print_events_by_owner(results_by_holder: dict):
+def print_events_by_holder(results_by_holder: dict):
     """
-    Print events grouped by original owner node, not by the node currently
-    storing the event. Delegated events appear under their original owner.
+    Print events grouped by the node currently storing each event.
     """
-    events_by_owner = {}
-    holders_no_response = []
-    holders_error = []
-
-    for holder_id, result in results_by_holder.items():
+    for holder_id in sorted(results_by_holder):
+        result = results_by_holder[holder_id]
         status = result.get("status")
+        events = result.get("events", [])
+
+        print(f"node {holder_id} stored events:")
 
         if not result.get("got_any"):
-            holders_no_response.append(holder_id)
+            print("  <no response>")
+            print()
             continue
 
-        if status not in (STATUS_OK, STATUS_EMPTY):
-            holders_error.append(
-                (holder_id, status)
-            )
+        if status == STATUS_EMPTY:
+            print("  <empty>")
+            print()
             continue
 
-        for ev in result.get("events", []):
-            item = dict(ev)
-            item["holder"] = holder_id
-
-            owner = item.get(
-                "event_owner",
-                0,
+        if status != STATUS_OK:
+            status_name = STATUS_NAME.get(
+                status,
+                f"status-{status}",
             )
 
-            events_by_owner.setdefault(
-                owner,
-                [],
-            ).append(item)
+            print(f"  <error: {status_name}>")
+            print()
+            continue
 
-    if not events_by_owner:
-        print("  <empty>")
-
-        if holders_no_response:
-            print(
-                f"  no response from holders: "
-                f"{holders_no_response}"
-            )
-
-        if holders_error:
-            err_text = ", ".join(
-                f"node {h}="
-                f"{STATUS_NAME.get(s, f'status-{s}')}"
-                for h, s in holders_error
-            )
-
-            print(f"  errors: {err_text}")
-
-        print()
-        return
-
-    for owner in sorted(events_by_owner):
-        events = events_by_owner[owner]
+        if not events:
+            print("  <no event packets received>")
+            print()
+            continue
 
         events.sort(
             key=lambda ev: (
                 ev.get("time_value", 0),
+                ev.get("event_owner", 0),
                 ev.get("event_id", 0),
-                ev.get("holder", 0),
             )
         )
 
-        print(f"node {owner} events:")
-
-        for idx, ev in enumerate(
-            events,
-            start=1,
-        ):
-            holder = ev.get(
-                "holder",
-                0,
-            )
-
-            if holder == owner:
-                delegated = ""
-            else:
-                delegated = f" stored_at={holder}"
-
+        for idx, ev in enumerate(events, start=1):
             print(
                 f"  [{idx}/{len(events)}] "
+                f"owner={ev['event_owner']} "
                 f"id={ev['event_id']} "
                 f"value={ev['event_value']} "
                 f"global_time={ev['time_value']} ms"
-                f"{delegated}"
             )
 
         print()
-
-    if holders_no_response:
-        print(
-            f"Note: no response from holders: "
-            f"{holders_no_response}"
-        )
-
-    if holders_error:
-        err_text = ", ".join(
-            f"node {h}="
-            f"{STATUS_NAME.get(s, f'status-{s}')}"
-            for h, s in holders_error
-        )
-
-        print(
-            f"Note: errors while reading holders: "
-            f"{err_text}"
-        )
-
-    print()
-
 
 # =========================
 # Command execution
@@ -1190,7 +1130,7 @@ def main():
                     debug=debug,
                 )
 
-                print_events_by_owner(results_by_holder)
+                print_events_by_holder(results_by_holder)
 
                 missing_nodes = [
                     node_id
